@@ -143,7 +143,9 @@ fn postgis_time_zone_live() {
     copy.attrs[key] = rustgis_data::Value::Int(9);
     copy.attrs[short] = rustgis_data::Value::parse("2026-01-05T08:00:00", rustgis_data::FieldType::DateTime);
     s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(copy);
+    let mark = s.notice_mark();
     s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")), "{:?}", texts(&s, mark));
     assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
     assert_eq!(ds(&s).value(ds(&s).features.len() - 1, short).to_string(), "2026-01-05T14:00:00Z");
     assert!(ds(&s).features.iter().any(|f| f.id == 9));
@@ -698,6 +700,91 @@ fn postgis_heights_kept_and_loaded_again_live() {
         .unwrap();
     s.run("pg.discardEdits", &json!({"layer": "Again"})).unwrap();
     assert_eq!(block(&s), Some(CrsBlock::unknown()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_postgis_readback(case: &str, trigger: Option<&str>, expected: (f64, f64, &str)) {
+    let Some(mut live) = ExportDb::open(&[case]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, name text, geom geometry(Point, 3826));
+             INSERT INTO {table} VALUES (1, 'seed', ST_SetSRID(ST_MakePoint(305990, 2769990), 3826))"
+        ))
+        .unwrap();
+    if let Some(body) = trigger {
+        live.db
+            .batch_execute(&format!(
+                "CREATE FUNCTION pg_temp.adjust() RETURNS trigger LANGUAGE plpgsql AS $$
+                   BEGIN {body}; RETURN NEW; END $$;
+                 CREATE TRIGGER adjust BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.adjust()"
+            ))
+            .unwrap();
+    }
+    let mut s = live.session();
+    let layer = json!({"layer": "T"});
+    s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    if expected.2 == "seed" {
+        s.run("edit.vertex", &json!({"layer":"T", "row":0, "index":0, "action":"move", "x":306000.4, "y":2770000.6})).unwrap();
+    } else {
+        s.run("edit.setValue", &json!({"layer":"T", "row":0, "field":"name", "value":"Maple"})).unwrap();
+    }
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 1);
+    let mark = s.notice_mark();
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["updated"], 1);
+    let sql = format!("SELECT ST_X(geom), ST_Y(geom), name, xmin::text::int8 FROM {table} WHERE id = 1");
+    let stored = live.db.query_one(sql.as_str(), &[]).unwrap();
+    let actual = (stored.get::<_, f64>(0), stored.get::<_, f64>(1), stored.get::<_, &str>(2));
+    assert_eq!(actual, expected);
+    let check = |s: &mut Session| {
+        let l = s.map().layers.iter().find(|l| l.name == "T").unwrap();
+        let ds = &l.dataset;
+        assert_eq!(ds.coord_crs().epsg(), 3826);
+        let rustgis_data::Geometry::Point(p) = ds.features.geometry(0).unwrap() else { panic!() };
+        let name = ds.value(0, ds.field_index("name").unwrap()).as_str().unwrap();
+        assert_eq!((p.x, p.y, name), actual);
+        assert_eq!(l.postgis.as_ref().unwrap().versions.get(1).unwrap().version, stored.get::<_, i64>(3));
+        assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    };
+    check(&mut s);
+    let notices = s.notices_since(mark);
+    let changed: Vec<_> = notices.iter().filter(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")).collect();
+    assert_eq!(changed.len(), usize::from(trigger.is_some()), "{notices:?}");
+    if let Some(n) = changed.first() {
+        assert!(n.text.contains("1 feature") && n.text.contains(&live.tables[0]), "{n:?}");
+    }
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["saved"], false);
+    s.run("pg.discardEdits", &layer).unwrap();
+    check(&mut s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_snapped_point_live() {
+    check_postgis_readback("xy_snap", Some("NEW.geom := ST_SnapToGrid(NEW.geom, 1)"), (306000.0, 2770001.0, "seed"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_plain_point_live() {
+    check_postgis_readback("xy_plain", None, (306000.4, 2770000.6, "seed"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_normalized_text_live() {
+    check_postgis_readback("attr_upper", Some("NEW.name := upper(NEW.name)"), (305990.0, 2769990.0, "MAPLE"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_plain_text_live() {
+    check_postgis_readback("attr_plain", None, (305990.0, 2769990.0, "Maple"));
 }
 
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
