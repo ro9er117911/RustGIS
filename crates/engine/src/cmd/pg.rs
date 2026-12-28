@@ -206,7 +206,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 let Some(change) = saved.read_back.remove(&row.id()) else { continue };
                 let mut different = change.shape.is_some();
                 if let Some(shape) = change.shape {
-                    l.dataset.features.set_shape(i, Some(shape), &mut drops);
+                    l.dataset.features.set_shape(i, shape, &mut drops);
                     moved = true;
                 }
                 for (field, value) in change.values {

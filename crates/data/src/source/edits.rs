@@ -129,7 +129,8 @@ pub struct Saved {
 /// What the database stored differently for one feature, in the layer's coordinates and field order.
 #[derive(Debug)]
 pub struct StoredChange {
-    pub shape: Option<crate::Shape>,
+    /// None when unchanged, Some(None) when the database removed its geometry.
+    pub shape: Option<Option<crate::Shape>>,
     pub values: Vec<(usize, crate::Value)>,
 }
 

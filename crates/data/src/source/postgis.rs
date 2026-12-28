@@ -2120,10 +2120,22 @@ impl PostgisSource {
     /// a date field that isn't a date RustGIS holds is null, counted in `unread`
     /// ([`Batch::unread_dates`]).
     fn feature(&self, r: &postgres::Row, unread: &mut Vec<usize>) -> Result<Option<(Feature, Lost)>> {
+        self.feature_with_null(r, unread, false)
+    }
+
+    /// A save also reads a row with a SQL NULL geometry, without treating it as a missing row.
+    /// The display reader still skips such rows. Undecodable non-NULL WKB is not a null shape.
+    fn feature_with_null(&self, r: &postgres::Row, unread: &mut Vec<usize>, allow_null: bool) -> Result<Option<(Feature, Lost)>> {
         let Some(id) = r.try_get::<_, Option<i64>>(0).ok().flatten() else { return Ok(None) };
-        let Some(body) = row_wkb(r) else { return Ok(None) };
-        let Some((geometry, part)) = wkb::decode_parts(body) else { return Ok(None) };
-        let (shape, infinite) = wkb::shape(geometry, body)?;
+        let (shape, lost) = match r.try_get::<_, Option<&[u8]>>(1) {
+            Ok(Some(body)) => {
+                let Some((geometry, part)) = wkb::decode_parts(body) else { return Ok(None) };
+                let (shape, infinite) = wkb::shape(geometry, body)?;
+                (Some(shape), Lost { part, infinite })
+            }
+            Ok(None) if allow_null => (None, Lost::default()),
+            _ => return Ok(None),
+        };
         let attrs = self
             .info
             .fields
@@ -2145,7 +2157,7 @@ impl PostgisSource {
             })
             .collect();
         // A negative key keeps its bits: still one id per row, and the same on every read.
-        Ok(Some((Feature::with_shape(id.cast_unsigned(), Some(shape), attrs), Lost { part, infinite })))
+        Ok(Some((Feature::with_shape(id.cast_unsigned(), shape, attrs), lost)))
     }
 
     /// The table's spatial index on the column, if it has one (a view has none of its own).
@@ -2884,7 +2896,7 @@ impl PostgisSource {
             let current: Result<std::collections::HashMap<u64, Stored>> = t
                 .query(format!("SELECT {} FROM {from} WHERE {k} = ANY($1::int8[])", cols.join(", ")).as_str(), &[&ids])?
                 .iter()
-                .filter_map(|r| self.feature(r, &mut Vec::new()).transpose())
+                .filter_map(|r| self.feature_with_null(r, &mut Vec::new(), true).transpose())
                 .map(|read| {
                     let (mut f, lost) = read?;
                     // In the edits' system; one that can't be converted there differs, and the
@@ -3117,11 +3129,15 @@ impl PostgisSource {
             // Read the final rows with their versions, after all statements and their triggers.
             // Stream them and keep only differences until the transaction commits.
             if !written.is_empty() {
+                // The last writes are done. Run pending deferred constraints, including constraint
+                // triggers, before the readback, not at commit after the values have been read.
+                t.batch_execute("SET CONSTRAINTS ALL IMMEDIATE")?;
                 use postgres::fallible_iterator::FallibleIterator;
                 let keys: Vec<i64> = written.keys().copied().collect();
                 let sql = format!(
-                    "SELECT {}, xmin::text::int8 FROM {from} WHERE {k} = ANY($1::int8[]) AND {}",
+                    "SELECT {}, xmin::text::int8 FROM {from} WHERE {k} = ANY($1::int8[]) AND ({} IS NULL OR ({}))",
                     cols.join(", "),
+                    self.table.geom(),
                     self.filter(false)
                 );
                 let mut rows = t.query_raw(sql.as_str(), [&keys])?;
@@ -3138,7 +3154,7 @@ impl PostgisSource {
                     let Some((sent, left_out, saved_row, moments)) = written.remove(&id) else {
                         return Ok(Err(format!("{}: unexpected row {id} after writing. Nothing was saved", self.table.label())));
                     };
-                    let (mut row, lost) = match self.feature(&r, &mut unread) {
+                    let (mut row, lost) = match self.feature_with_null(&r, &mut unread, true) {
                         Ok(Some(decoded)) => decoded,
                         Ok(None) => return Ok(Err(format!("{}: can't read row {id} back. Nothing was saved", self.table.label()))),
                         Err(e) => return Ok(Err(e.to_string())),
@@ -3158,8 +3174,10 @@ impl PostgisSource {
                             return Ok(Err(format!("row {id}: can't convert the saved geometry to {} with its heights. Nothing was saved", held.label())));
                         };
                         (row.geometry, row.zm) = (Some(g), Some(Box::new(zm)));
-                    } else if let Some(to) = &to_held {
-                        row.geometry = row.geometry.as_ref().and_then(|g| to.whole_geometry(g));
+                    } else if let Some(to) = &to_held
+                        && let Some(g) = &row.geometry
+                    {
+                        row.geometry = to.whole_geometry(g);
                         if row.geometry.is_none() {
                             return Ok(Err(format!("row {id}: can't convert the saved geometry to {}. Nothing was saved", held.label())));
                         }
@@ -3237,7 +3255,7 @@ impl PostgisSource {
 fn stored_change(row: Feature, sent: &Feature, mapped: &[Option<usize>], assigned: Option<usize>) -> Option<StoredChange> {
     let moved = row.geometry != sent.geometry || row.zm() != sent.zm();
     let (_, shape, attrs) = row.into_shape_parts();
-    let shape = shape.filter(|_| moved);
+    let shape = moved.then_some(shape);
     let mut values = Vec::new();
     for (field, value) in mapped.iter().zip(attrs) {
         let Some(i) = *field else { continue };
@@ -3251,7 +3269,7 @@ fn stored_change(row: Feature, sent: &Feature, mapped: &[Option<usize>], assigne
 impl StoredChange {
     fn bytes(&self) -> usize {
         let bytes = size_of::<Self>()
-            .saturating_add(self.shape.as_ref().map_or(0, crate::Shape::held_bytes))
+            .saturating_add(self.shape.as_ref().and_then(Option::as_ref).map_or(0, crate::Shape::held_bytes))
             .saturating_add(self.values.capacity().saturating_mul(size_of::<(usize, Value)>()));
         self.values.iter().fold(bytes, |n, (_, v)| match v {
             Value::Text(s) => n.saturating_add(s.capacity()),
@@ -4923,7 +4941,7 @@ mod tests {
         let saved = save(&open("flat"), &update("flat", 1, at(1, 7.25, 6.25, Some(3.0), None)));
         assert_eq!(stored("flat", 1), "POINT(7 6)");
         assert_eq!(saved.zm_left_out, 0);
-        assert!(saved.read_back[&1].shape.as_ref().unwrap().zm().is_none());
+        assert!(saved.read_back[&1].shape.as_ref().unwrap().as_ref().unwrap().zm().is_none());
 
         // A check of three numbers a vertex: each row keeps the kind it has, and a new one takes its own.
         let three = open("three");
@@ -5039,7 +5057,7 @@ mod tests {
             let saved = save(at(c.x, c.y, held_z + 20.0));
             let actual = height(&src.read_editable(None, 10).unwrap().features.into_iter().find(|f| f.id == 1).unwrap());
             assert!((actual - z - 20.0 / up - 1.0).abs() < 1e-3, "{actual}");
-            let shape = saved.read_back[&1].shape.as_ref().unwrap();
+            let shape = saved.read_back[&1].shape.as_ref().unwrap().as_ref().unwrap();
             let readback = shape.zm().unwrap().z().unwrap()[0];
             assert!((readback - held_z - 20.0 - up).abs() < 1e-3, "{readback}");
         }
