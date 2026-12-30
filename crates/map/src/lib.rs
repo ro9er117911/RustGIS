@@ -605,13 +605,27 @@ impl Layer {
         self.dataset.fields.is_empty() && (self.source.is_some() || self.raster.is_some())
     }
 
+    /// Whether this layer has a saved vertical system the reader could not interpret.
+    pub fn vertical_unread(&self) -> bool {
+        self.dataset.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::unread)
+            || self.raster.as_ref().and_then(|r| r.crs_block.as_ref()).is_some_and(rustgis_data::crs_block::CrsBlock::unread)
+    }
+
+    /// A saved system that could not be read has been reported. Its definition stays intact.
+    pub fn clear_vertical_unread(&mut self) {
+        if let Some(block) = self.dataset.crs_block.as_mut() {
+            block.clear_unread();
+        }
+        if let Some(block) = self.raster.as_mut().and_then(|r| r.crs_block.as_mut()) {
+            block.clear_unread();
+        }
+    }
+
     /// Clears transient read repairs after their retained layer has reported them.
     pub fn clear_read_counts(&mut self) {
         self.levels_unread = LevelsUnread::default();
         self.stroke_reads = StrokeReads::default();
-        if let Some(block) = self.dataset.crs_block.as_mut() {
-            block.clear_unread();
-        }
+        self.clear_vertical_unread();
         self.exclusions.clear_unread();
     }
 

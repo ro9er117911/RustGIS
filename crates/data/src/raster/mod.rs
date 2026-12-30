@@ -157,12 +157,13 @@ fn step_within(w: usize, h: usize, max: usize) -> Option<usize> {
     Some(k)
 }
 
-/// What a tile says of its heights' vertical reference, once a layer (a raster's `lost`): the
-/// layer's coordinate system is horizontal only, so this is where it is said.
-fn vertical_note(surface: &str) -> String {
-    format!(
-        "heights are meters above {surface}, not the WGS 84 ellipsoid; the layer's coordinate system doesn't carry a vertical datum, so compare it with ellipsoidal heights (GPS, many lidar files) only after a geoid correction"
-    )
+/// SRTM and DTED's E96 refer to the same heights, in metres above the EGM96 geoid.
+fn egm96(lost: &mut crate::loss::Notes) -> Option<crate::crs_block::CrsBlock> {
+    let block = crate::crs_block::CrsBlock::of_epsg(5773);
+    if block.is_none() {
+        lost.push(wkt::vertical_dropped("EGM96 height (EPSG:5773)"));
+    }
+    block
 }
 
 /// What reading a grid's no-data posts says: `None` when there are none.
@@ -1291,6 +1292,8 @@ pub struct Raster {
     pub bands: Bands,
     pub transform: GeoTransform,
     pub crs: Crs,
+    /// What the source says its samples are measured from. Independent of the grid's coordinates.
+    pub crs_block: Option<crate::crs_block::CrsBlock>,
     pub nodata: Option<f64>,
     pub color: ColorHint,
     /// Pixel type in the file (`UInt8`, `Float32`…).
@@ -1571,6 +1574,7 @@ impl Raster {
             step: 1,
             posts: false,
             georeferenced: true,
+            crs_block: None,
             crs_assumed: false,
             crs_given: false,
             lost: Default::default(),
@@ -1611,6 +1615,20 @@ impl Raster {
         use crate::loss::{LossCode, Note};
         // Each with its code, named by where it came from.
         self.lost.extend(pam.lost.iter().map(|l| l.clone().prefixed(from)));
+        if let Some(block) = &pam.crs_block {
+            if !tiff {
+                if !block.is_unknown() {
+                    self.lost.push(wkt::vertical_dropped(&block.label()).prefixed(from));
+                }
+            } else if block.is_unknown() || self.lost.iter().any(|n| n.loss == Some(LossCode::DroppedVerticalCrs)) {
+                self.crs_block = None;
+            } else if self.crs_block.as_ref().is_some_and(|own| !own.same_system(block)) {
+                self.crs_block = None;
+                self.lost.push(wkt::vertical_dropped("conflicting GeoTIFF and .aux.xml vertical systems"));
+            } else {
+                self.crs_block = Some(block.clone());
+            }
+        }
         self.lost.extend(pam.unapplied_colours(&self.color, matches!(self.color, ColorHint::Palette(_)), self.bands.len(), from));
         // Band metadata for bands the raster doesn't have has nowhere to go.
         let outside_bands = || pam.bands.iter().filter(|b| b.band == 0 || b.band > self.bands.len());

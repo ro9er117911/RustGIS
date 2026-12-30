@@ -242,6 +242,7 @@ pub struct Layout {
     /// duplicate size. Unrelated metadata notices do not say whether any overviews exist.
     pub discarded_overviews: bool,
     pub crs: Crs,
+    crs_block: Option<crate::crs_block::CrsBlock>,
     /// The full image's georeferencing.
     pub transform: GeoTransform,
     pub nodata: Option<f64>,
@@ -285,6 +286,7 @@ impl Layout {
     /// Applies band metadata from the captured header and sidecar, with the same precedence
     /// as a whole-file read. The caller has already built the raster in the layout's pixel grid.
     pub fn apply_band_metadata(&self, raster: &mut super::Raster) {
+        raster.crs_block.clone_from(&self.crs_block);
         if let Some(described) = &self.described {
             raster.apply_pam(described, super::pam::GDAL_METADATA);
         }
@@ -511,6 +513,13 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
     // Another body's system is said, as when the file is read whole.
     let mut lost: crate::loss::Notes = super::planetary::note_of(geo.crs).into_iter().collect();
     // A datum assumed, and the file's copyright, as when it is read whole.
+    let crs_block = match geo.vertical {
+        Ok(block) => block,
+        Err(note) => {
+            lost.push(note);
+            None
+        }
+    };
     if geo.assumed {
         lost.push(crate::loss::Note::loss(crate::loss::LossCode::AssumedCrs, super::geotiff::NO_EPSG_GEOGRAPHIC));
     }
@@ -819,6 +828,7 @@ fn read_layout(r: Sparse, sidecar: Option<&Arc<super::pam::Pam>>) -> Result<Pars
         scan_complete,
         discarded_overviews: mismatched_count != 0 || same_count != 0,
         crs: geo.crs,
+        crs_block,
         transform: geo.transform,
         nodata: nodata_exact.map(super::Exact::wide),
         nodata_exact,

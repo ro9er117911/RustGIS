@@ -9973,6 +9973,14 @@ pub(crate) fn raster_reading(rl: &rustgis_engine::map::RasterLayer) -> &'static 
 }
 
 fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens) {
+    let vertical = || match rl.crs_block.as_ref() {
+        Some(block) if block.is_ellipsoidal() => tl!("Heights above the ellipsoid").to_string(),
+        Some(block) if !block.is_unknown() => match block.epsg() {
+            Some(code) => format!("{} (EPSG:{code})", block.label()),
+            None => block.name().map_or_else(|| tl!("Unnamed vertical system").to_string(), |_| block.label()),
+        },
+        _ => tl!("Not known").to_string(),
+    };
     let Some(d) = rl.preview_ok("showing raster bands in the pane") else {
         // Its pixels are on their way until they land, or fail (said why).
         match &rl.error {
@@ -9991,6 +9999,11 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
         }
         // Where the rows of a box came from, kept whether or not its cells could be read.
         egui::Grid::new("raster_rows_source").num_columns(2).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+            if rl.crs_block.is_some() {
+                ui.label(egui::RichText::new(tl!("Saved vertical system")).color(t.text_dim));
+                ui.label(vertical());
+                ui.end_row();
+            }
             for (k, v) in rows_source(rl) {
                 ui.label(egui::RichText::new(tl!(k)).color(t.text_dim));
                 ui.add(egui::Label::new(&v).truncate()).on_hover_text(&v);
@@ -10013,6 +10026,7 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
         ("Pixel type", d.data_type.clone()),
         ("Cell size", format!("{} × {}{unit}", f(cx), f(cy))),
         ("Coordinate system", d.crs.label()),
+        ("Vertical system", vertical()),
         ("NoData", d.nodata.map(|v| v.to_string()).unwrap_or_else(|| "—".into())),
         ("Symbology", tl!(rl.style.renderer.label()).to_string()),
         ("Stretch", tl!(rl.style.stretch.label()).to_string()),
@@ -10045,8 +10059,9 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
     egui::Grid::new("raster_details").num_columns(2).striped(true).max_col_width(value_w).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
         for (k, v) in rows {
             ui.label(egui::RichText::new(tl!(k)).color(t.text_dim));
-            // Long paths are cut short instead of widening the pane; hover shows them whole.
-            ui.add(egui::Label::new(&v).truncate()).on_hover_text(&v);
+            // Keep the EPSG code visible even when the system's name fills a line.
+            let value = egui::Label::new(&v);
+            ui.add(if k == "Vertical system" { value.wrap() } else { value.truncate() }).on_hover_text(&v);
             ui.end_row();
         }
     });

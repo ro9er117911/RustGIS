@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use rustgis_data::crs_block::CrsBlock;
 use rustgis_data::raster::{BandStats, ColorHint, LayerPixels, Raster};
 use serde::{Deserialize, Serialize};
 use web_time::Instant;
@@ -78,6 +79,9 @@ pub struct RasterLayer {
     /// summaries read the store with; a slice kept as its GeoTIFF's bytes has it written in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<String>,
+    /// The vertical system of the last successful read. Kept while the file is missing or loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_block: Option<CrsBlock>,
     /// A Zarr variable that follows the time slider: its slice is the step the slider shows,
     /// read by the engine as the slider moves (opengeos/RustGIS#554).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -766,6 +770,7 @@ impl RasterLayer {
             embedded_lost: false,
             subdataset: sub.filter(|_| !elevation).map(String::from),
             crs: self.crs.clone().filter(|_| !elevation && !set_aside),
+            crs_block: CrsBlock::read_again(self.crs_block.as_ref(), r.crs_block.clone()),
             time_zarr: None,
             placement: self.placement,
             turn: self.placement.and(self.turn),
@@ -850,6 +855,7 @@ impl RasterLayer {
             embedded_lost: false,
             subdataset: None,
             crs: None,
+            crs_block: raster.crs_block.clone(),
             time_zarr: None,
             placement: None,
             turn: None,
@@ -932,6 +938,7 @@ impl RasterLayer {
             embedded_lost: false,
             subdataset: None,
             crs: None,
+            crs_block: raster.crs_block.clone(),
             time_zarr: None,
             placement: None,
             turn: None,
@@ -1018,6 +1025,7 @@ impl RasterLayer {
             embedded_lost: false,
             subdataset: None,
             crs: None,
+            crs_block: None,
             time_zarr: None,
             placement: None,
             turn: None,
@@ -1537,7 +1545,7 @@ impl RasterLayer {
         match r {
             Ok(mut r) => {
                 physical_units(&mut r, self.scaled);
-                self.forget_ignored_options(&r);
+                self.record_source(&r);
                 self.repair_style(&r);
                 self.say_stored_values(&r);
                 self.data = Some(LayerPixels::new(Arc::new(r)));
@@ -1846,7 +1854,7 @@ impl RasterLayer {
             Ok(raster) => {
                 self.pixels_said = false;
                 self.lost_said = false;
-                self.forget_ignored_options(&raster);
+                self.record_source(&raster);
                 let look = self.look.take();
                 if let Some(look) = &look {
                     self.look_lost = RasterStyle::look_lost(&raster, look);
@@ -1939,6 +1947,7 @@ impl RasterLayer {
             embedded_lost: _,
             subdataset,
             crs,
+            crs_block: _,
             time_zarr,
             placement,
             // Applied to the pixels in data.
@@ -2718,11 +2727,13 @@ impl RasterLayer {
         read_placed(path, subdataset, self.crs.as_deref(), self.scan_placement(), reopening, self.undef_kept)
     }
 
+    /// Updates the metadata only when the pixels have arrived, before replacing the old ones.
     /// Drops the subdataset and coordinate system of an SRTM tile or DTED file read from its path
     /// (a project saved when these files went through GDAL kept them): reading it said they are
     /// ignored, once, and the project saved again leaves them out, so the next open doesn't say it
     /// again.
-    fn forget_ignored_options(&mut self, read: &Raster) {
+    fn record_source(&mut self, read: &Raster) {
+        self.crs_block = CrsBlock::read_again(self.crs_block.as_ref(), read.crs_block.clone());
         if self.embedded.is_none() && self.path.as_deref().is_some_and(rustgis_data::raster::is_elevation_name) {
             self.subdataset = None;
             self.crs = None;
@@ -5981,6 +5992,7 @@ impl RasterLayer {
             embedded_lost: _,
             subdataset: _,
             crs: _,
+            crs_block: _,
             time_zarr,
             placement: _,
             turn: _,
@@ -7252,6 +7264,21 @@ mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
         let data: Vec<f32> = (0..16).map(|i| (i % 4 + i / 4) as f32).collect();
         Raster::new("dem", 4, 4, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap()
+    }
+
+    #[test]
+    fn a_raster_keeps_its_last_vertical_system_until_replacement_succeeds() {
+        let mut r = dem();
+        r.crs_block = CrsBlock::of_epsg(8904);
+        let mut layer = RasterLayer::from_path(r, "height.tif");
+        layer.land(Err("file missing".into()));
+        assert_eq!(layer.crs_block.as_ref().and_then(CrsBlock::epsg), Some(8904));
+        layer.land(Ok(Arc::new(dem())));
+        assert!(layer.crs_block.is_none());
+        let mut replacement = dem();
+        replacement.crs_block = CrsBlock::of_epsg(5773);
+        layer.land(Ok(Arc::new(replacement)));
+        assert_eq!(layer.crs_block.as_ref().and_then(CrsBlock::epsg), Some(5773));
     }
 
     fn palette_layer_with_adjustments() -> RasterLayer {

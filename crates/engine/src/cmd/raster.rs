@@ -4708,6 +4708,10 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         "georeferenced": r.georeferenced,
         "noData": r.nodata,
         "crs": r.crs.label(),
+        "verticalCrs": rl.crs_block.as_ref().filter(|b| !b.is_unknown()).map(|b| json!({
+            "name": b.label(),
+            "epsg": b.epsg(),
+        })),
         "cellSize": [cx, cy],
         "extent": {"west": r.extent().min_x, "south": r.extent().min_y, "east": r.extent().max_x, "north": r.extent().max_y},
         "renderer": rl.style.renderer.label(),

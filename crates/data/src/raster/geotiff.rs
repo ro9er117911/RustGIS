@@ -16,6 +16,7 @@ use super::cog::Sparse;
 use super::crs::CustomCrs;
 use super::{ColorHint, Crs, Exact, GeoTransform, ImageGrid, Raster, Uncounted, max_samples};
 use crate::capped::Limit;
+use crate::crs_block::CrsBlock;
 use crate::loss::{LossCode, Note};
 use crate::{DataError, Result};
 
@@ -35,6 +36,7 @@ struct Geo {
     /// steps along the axes.
     affine: Option<[f64; 6]>,
     crs: Option<Crs>,
+    vertical: std::result::Result<Option<CrsBlock>, Note>,
     /// An EPSG code that was named but isn't known.
     unknown_epsg: Option<u32>,
     geographic_model: bool,
@@ -340,6 +342,9 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam: O
     } else {
         by_code()
     };
+    let horizontal = code.and_then(|c| u16::try_from(c).ok()).and_then(|c| Crs::Epsg(c).without_heights());
+    let crs = horizontal.or(crs);
+    let compound = horizontal.and(code);
     // Another body's system ([`super::planetary`]). A geographic one is its own system, not WGS 84:
     // its longitude/latitude are read as they are, and a GeoTIFF written from it keeps its keys.
     // A projection of it that can't be read is refused, because its metres would be read as
@@ -416,6 +421,7 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam: O
         transform,
         affine,
         crs,
+        vertical: vertical_keys(keys, pam.and_then(|p| p.crs).or(crs), compound),
         unknown_epsg: code.filter(|_| crs.is_none()),
         geographic_model,
         nodata_exact,
@@ -551,6 +557,7 @@ impl Geo {
             transform: GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 1.0, pixel_height: -1.0 },
             affine: None,
             crs: None,
+            vertical: Ok(None),
             unknown_epsg: None,
             geographic_model: false,
             nodata_exact: nodata_tag(dec),
@@ -564,6 +571,7 @@ impl Geo {
 }
 
 pub(crate) struct CogGeo {
+    pub vertical: std::result::Result<Option<CrsBlock>, Note>,
     pub crs: Crs,
     pub transform: GeoTransform,
     pub nodata: Option<Exact>,
@@ -598,7 +606,7 @@ pub(crate) fn cog_geo<R: Read + Seek>(
             None => return Err(geo.unplaced()),
         },
     };
-    Ok(Ok(CogGeo { crs, transform: geo.transform, nodata: geo.nodata_exact, assumed, pam_override }))
+    Ok(Ok(CogGeo { vertical: geo.vertical, crs, transform: geo.transform, nodata: geo.nodata_exact, assumed, pam_override }))
 }
 
 /// Why a GeoTIFF in a local engineering system isn't read in place (#1971).
@@ -664,6 +672,78 @@ pub(crate) mod tests_support {
         img.write_data(&px).unwrap_or_else(|e| panic!("{e}"));
         out.into_inner()
     }
+}
+
+/// GeoTIFF 1.1, Annex D. The vertical key can be a vertical CRS or a geographic 3D
+/// CRS on the horizontal datum. Neither a unit nor a datum code is itself a CRS.
+fn vertical_keys(keys: &[u16], grid: Option<Crs>, compound: Option<u32>) -> std::result::Result<Option<CrsBlock>, Note> {
+    use super::wkt::vertical_dropped;
+    // SHORT arrays can follow the directory. They are parameters, not keys.
+    let count = keys.get(3).copied().map(usize::from).unwrap_or(0);
+    let entries = key_entries(keys).unwrap_or_default().iter().take(count);
+    let short = |id| {
+        let mut matching = entries.clone().filter(|entry| entry[0] == id);
+        match (matching.next(), matching.next()) {
+            (None, _) => Ok(None),
+            (Some([_, 0, 1, code]), None) => Ok(Some(u32::from(*code))),
+            _ => Err(vertical_dropped(&format!("invalid or repeated GeoKey {id}"))),
+        }
+    };
+    let explicit = short(4096)?.filter(|&code| code != 0);
+    let datum = short(4098)?.filter(|&code| code != 0);
+    let Some(code) = explicit.or(compound) else {
+        if let Some(datum) = datum {
+            return Err(vertical_dropped(&format!("VerticalDatumGeoKey {datum} without a vertical CRS")));
+        }
+        if entries.clone().any(|entry| entry[0] == 4097) {
+            return Err(vertical_dropped("vertical citation without a vertical CRS"));
+        }
+        return Ok(None);
+    };
+    let dropped = || vertical_dropped(&format!("GeoTIFF vertical reference {code}"));
+    if explicit.is_some() && !(1024..=32766).contains(&code) {
+        return Err(dropped());
+    }
+    let block = CrsBlock::of_code(code).ok_or_else(dropped)?;
+    if block.is_ellipsoidal() {
+        let system = terrio_crs::SpatialRef::from_epsg(code).map_err(|_| dropped())?;
+        let geographic = system.geographic_code();
+        if geographic.is_none() || geographic != grid.and_then(Crs::geographic_code) {
+            return Err(vertical_dropped(super::wkt::ANOTHER_DATUM));
+        }
+        if !system
+            .axes()
+            .get(2)
+            .is_some_and(|axis| axis.direction.eq_ignore_ascii_case("up") && (axis.unit_conversion_factor - 1.0).abs() < 1e-9)
+        {
+            return Err(dropped());
+        }
+    } else if explicit.is_some() && block.epsg() != explicit {
+        return Err(dropped());
+    }
+    if let Some(datum) = datum
+        && block.datum_epsg() != Some(datum)
+    {
+        return Err(vertical_dropped(&format!("GeoTIFF vertical reference {code} with conflicting datum {datum}")));
+    }
+    if let (Some(_), Some(combined)) = (explicit, compound)
+        && !CrsBlock::of_code(combined).is_some_and(|other| block.same_system(&other))
+    {
+        return Err(vertical_dropped("conflicting compound CRS and VerticalGeoKey"));
+    }
+    if let Some(unit) = short(4099)? {
+        let metres = match unit {
+            9001 => 1.0,
+            9002 => 0.3048,
+            9003 => 1200.0 / 3937.0,
+            _ => return Err(dropped()),
+        };
+        let scale = if block.is_ellipsoidal() { 1.0 } else { block.vertical_axis().ok_or_else(dropped)?.to_meter };
+        if (scale - metres).abs() > 1e-9 {
+            return Err(vertical_dropped(&format!("GeoTIFF vertical reference {code} with conflicting unit {unit}")));
+        }
+    }
+    Ok(Some(block))
 }
 
 /// A GeoKey's parameter: inline, or from the double or ASCII parameter tags.
@@ -3236,6 +3316,10 @@ fn read_image(
     r.rounded = rounded;
     r.copyright = copyright.filter(|c| !c.is_empty());
     r.lost.extend(copyright_lost);
+    match geo.vertical {
+        Ok(block) => r.crs_block = block,
+        Err(note) => r.lost.push(note),
+    }
     r.lost.extend(pam_override);
     r.lost.extend(super::planetary::note_of(crs));
     r.crs_assumed = assumed.is_some();
@@ -8407,6 +8491,85 @@ mod tests {
         assert_eq!((r.width, r.height, r.data_type.as_str()), (11_862_272, 8, "UInt32"));
         assert_eq!((r.bands[0].stats.count, r.bands[0].stats.min, r.bands[0].stats.max), (94_898_176, 0.0, 0.0));
         assert_eq!(r.bands[0].stats.categories.as_deref(), Some(&[0.0][..]));
+    }
+
+    fn elevation_tiff(horizontal: u16, extra: &[[u16; 4]]) -> Vec<u8> {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let mut keys = vec![1, 1, 1, 2 + extra.len() as u16, 1024, 0, 1, 1, 3072, 0, 1, horizontal];
+        keys.extend_from_slice(extra.as_flattened());
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        let mut image = enc.new_image::<colortype::GrayI16>(2, 2).unwrap();
+        image.encoder().write_tag(Tag::ModelPixelScaleTag, &[20.0f64, 20.0, 1.0][..]).unwrap();
+        image.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 306000.0, 2770000.0, 0.0][..]).unwrap();
+        image.encoder().write_tag(Tag::GeoKeyDirectoryTag, &keys[..]).unwrap();
+        image.write_data(&[35; 4]).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn a_vertical_geokey_is_independent_of_grid_and_samples() {
+        use super::super::cog::{Parse, describe_overview, layout_with_pam};
+        for (grid, extra, xy, vertical) in [
+            (3826, &[][..], 3826, None),
+            (3826, &[[4096, 0, 1, 0]], 3826, None),
+            (3826, &[[4096, 0, 1, 8904], [4098, 0, 1, 1224]], 3826, Some(8904)),
+            (3826, &[[4096, 0, 1, 8904]], 3826, Some(8904)),
+            (3826, &[[4096, 0, 1, 8904], [4099, 0, 1, 9001]], 3826, Some(8904)),
+            (7415, &[], 28992, Some(5709)),
+        ] {
+            let file = elevation_tiff(grid, extra);
+            let mut r = read(std::io::Cursor::new(&file), "height").unwrap();
+            assert_eq!(r.crs, Crs::Epsg(xy));
+            assert_eq!(r.crs_block.as_ref().and_then(CrsBlock::epsg), vertical);
+            assert!(r.lost.is_empty(), "{:?}", r.lost);
+            assert_eq!(r.transform.to_world(0.5, 0.5), rustgis_geom::Coord::new(306010.0, 2769990.0));
+            assert_eq!(r.value(0, 0, 0), Some(35.0));
+            let header = Sparse::default().with(0, file);
+            let Parse::Done(layout) = layout_with_pam(&header, None).unwrap() else { panic!("expected a layout") };
+            r.crs_block = None;
+            describe_overview(&mut r, "height", &layout, 0, Vec::new());
+            assert_eq!(r.crs_block.as_ref().and_then(CrsBlock::epsg), vertical);
+            assert!(r.lost.is_empty(), "{:?}", r.lost);
+        }
+
+        assert!(vertical_keys(&[1, 1, 1, 0, 4096, 0, 1, 8904], None, None).unwrap().is_none());
+        let above = read(std::io::Cursor::new(elevation_tiff(32633, &[[4096, 0, 1, 4979]])), "height").unwrap();
+        assert_eq!(above.crs_block, Some(CrsBlock::ellipsoidal()));
+    }
+
+    #[test]
+    fn a_compound_sidecar_and_the_vertical_key_must_agree() {
+        let wkt = terrio_crs::SpatialRef::compound(28992, 5709).unwrap().to_wkt().unwrap();
+        let pam = super::super::pam::parse(&format!("<PAMDataset><SRS>{wkt}</SRS></PAMDataset>")).unwrap();
+        for (extra, conflict) in [(&[][..], false), (&[[4096, 0, 1, 5709]], false), (&[[4096, 0, 1, 5773]], true)] {
+            let file = elevation_tiff(28992, extra);
+            let r = super::super::read_tiff_with_sidecar("height.tif", &file, Some(&pam)).unwrap();
+            assert_eq!(r.crs, Crs::Epsg(28992));
+            assert_eq!(r.crs_block.as_ref().and_then(CrsBlock::epsg), (!conflict).then_some(5709));
+            assert_eq!(r.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).count(), usize::from(conflict));
+        }
+    }
+
+    #[test]
+    fn an_unusable_vertical_key_is_said_once_without_moving_the_grid() {
+        for extra in [
+            &[[4096, 0, 1, 32767]][..],
+            &[[4096, 0, 1, 4326]],
+            &[[4096, 0, 1, 7415]],
+            &[[4096, 0, 1, 8904], [4098, 0, 1, 5103]],
+            &[[4098, 0, 1, 1224]],
+            &[[4097, 34737, 5, 0]],
+            &[[4096, 0, 1, 8904], [4096, 0, 1, 5773]],
+            &[[4096, 0, 1, 8904], [4099, 0, 1, 9002]],
+            &[[4096, 0, 1, 4979]],
+        ] {
+            let r = read(std::io::Cursor::new(elevation_tiff(3826, extra)), "height").unwrap();
+            assert_eq!(r.crs, Crs::Epsg(3826));
+            assert_eq!(r.value(0, 1, 0), Some(35.0));
+            assert!(r.crs_block.is_none());
+            assert_eq!(r.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).count(), 1, "{extra:?} {:?}", r.lost);
+        }
     }
 
     /// A 2 × 2 Int16 GeoTIFF of `values`, no-data -9999, with `xml` in its GDAL metadata tag.

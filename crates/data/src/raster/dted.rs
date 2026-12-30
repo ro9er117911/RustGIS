@@ -56,7 +56,7 @@
 //! terrain has, so a height decoding below −16000 (other than the void, every bit set) is decoded
 //! as two's complement instead, and counted in a notice ([`decode_height`]).
 
-use super::{ColorHint, Crs, Raster, max_samples, post_transform, step_within, vertical_note, void_note};
+use super::{ColorHint, Crs, Raster, max_samples, post_transform, step_within, void_note};
 use crate::{DataError, Result};
 
 /// The headers' length: the UHL, DSI and ACC (3.10.7.4).
@@ -340,13 +340,14 @@ fn read_from_limited(file_name: &str, mut source: impl std::io::Read, max: usize
         // None named: the standard sets WGS 84, so nothing is assumed past it.
         _ => lost.push("it doesn't name its horizontal datum; it is read as WGS 84, as MIL-PRF-89020B sets"),
     }
-    let surface = match field(bytes, DSI + 141, 3) {
-        Some("E96") => "the EGM96 geoid (mean sea level)".to_string(),
-        Some("MSL") => "mean sea level (its vertical datum MSL)".to_string(),
-        Some(other) if !other.trim().is_empty() => format!("its vertical datum {:?}, taken for mean sea level", other.trim()),
-        _ => "mean sea level (it doesn't name its vertical datum; MIL-PRF-89020B sets EGM96)".to_string(),
+    let crs_block = match field(bytes, DSI + 141, 3).map(str::trim) {
+        Some("E96") => super::egm96(&mut lost),
+        Some("") => None,
+        other => {
+            lost.push(super::wkt::vertical_dropped(&format!("DTED datum {}", other.unwrap_or("(invalid)"))));
+            None
+        }
     };
-    lost.push(vertical_note(&surface));
 
     // The data records, one a longitude line, west to east (3.10.5, 3.12 f), read one at a time;
     // the checks on them all are made once they are read, in the order they were made on the
@@ -511,6 +512,7 @@ fn read_from_limited(file_name: &str, mut source: impl std::io::Read, max: usize
         r.step = step as u32;
         r.posts = true;
     }
+    r.crs_block = crs_block;
     r.lost = lost;
     Ok(r)
 }
@@ -700,23 +702,23 @@ mod tests {
         assert_eq!(r.value(0, 4, 5), Some(-95.0));
         let sw = t.to_world(0.5, 10.5);
         assert!((sw.x + 122.0).abs() < 1e-9 && (sw.y - 37.0).abs() < 1e-9);
-        // Its spacing isn't level 1's, the vertical datum and the one void are said.
+        // Its spacing isn't level 1's, and one post is void.
         assert!(r.lost.iter().any(|l| l.contains("isn't the 3″ by 3″")), "{:?}", r.lost);
-        assert!(r.lost.iter().any(|l| l.contains("EGM96 geoid")), "{:?}", r.lost);
+        assert_eq!(r.crs_block.unwrap().epsg(), Some(5773));
         assert!(r.lost.iter().any(|l| l == "1 of its 121 heights is a void (-32767), read as no data"), "{:?}", r.lost);
-        assert_eq!(r.lost.len(), 3, "{:?}", r.lost);
+        assert_eq!(r.lost.len(), 2, "{:?}", r.lost);
     }
 
     #[test]
-    fn a_full_level_1_cell_says_only_its_vertical_datum() {
+    fn a_full_level_1_cell_keeps_its_vertical_datum() {
         let bytes = dted("0060000E", "0450000S", (30, 30), (1201, 1201), |i, j| Some(((i + j) % 300) as i16));
         let r = read("s45e006.dt1", &bytes).unwrap();
         assert_eq!((r.width, r.height), (1201, 1201));
         let d = 3.0 / 3600.0;
         assert!((r.transform.origin_x - (6.0 - d / 2.0)).abs() < 1e-12);
         assert!((r.transform.origin_y - (-44.0 + d / 2.0)).abs() < 1e-12);
-        assert_eq!(r.lost.len(), 1, "{:?}", r.lost);
-        assert!(r.lost[0].contains("EGM96"), "{:?}", r.lost);
+        assert!(r.lost.is_empty(), "{:?}", r.lost);
+        assert_eq!(r.crs_block.unwrap().epsg(), Some(5773));
     }
 
     #[test]
@@ -731,7 +733,7 @@ mod tests {
         assert!((r.transform.origin_y - (61.0 + dy / 2.0)).abs() < 1e-12);
         assert_eq!(r.value(0, 600, 1200), Some(0.0 + 0.0), "the south-east post: column 600, point 0");
         assert_eq!(r.value(0, 7, 1200 - 9), Some(16.0));
-        assert_eq!(r.lost.len(), 1, "{:?}", r.lost);
+        assert!(r.lost.is_empty(), "{:?}", r.lost);
         // The same spacing at 40°N isn't what the spec sets there.
         let r = read("n40e010.dt1", &dted("0100000E", "0400000N", (60, 30), (601, 1201), |_, _| Some(1))).unwrap();
         assert!(r.lost.iter().any(|l| l.contains("3″ of latitude by 6″ of longitude") && l.contains("3″ by 3″")), "{:?}", r.lost);
@@ -995,7 +997,12 @@ mod tests {
         b[DSI + 144..DSI + 149].copy_from_slice(b"WGS72");
         let r = read("x.dt1", &b).unwrap();
         assert!(r.lost.iter().any(|l| l.contains("longitude interval 30 (the UHL's is 3600)")), "{:?}", r.lost);
-        assert!(r.lost.iter().any(|l| l.contains("mean sea level (its vertical datum MSL)")), "{:?}", r.lost);
+        assert!(r.crs_block.is_none());
+        assert!(r.lost.iter().any(|l| l.loss == Some(crate::loss::LossCode::DroppedVerticalCrs) && l.contains("MSL")), "{:?}", r.lost);
+        b[DSI + 141..DSI + 144].copy_from_slice(b"   ");
+        let blank = read("x.dt1", &b).unwrap();
+        assert!(blank.crs_block.is_none());
+        assert!(!blank.lost.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)));
         assert!(r.lost.iter().any(|l| l.contains("\"WGS72\"")), "{:?}", r.lost);
     }
 

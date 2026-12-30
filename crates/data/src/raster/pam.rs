@@ -168,6 +168,7 @@ impl Scaling {
 pub struct Pam {
     pub bands: Vec<PamBand>,
     pub(crate) crs: Option<super::Crs>,
+    pub(crate) crs_block: Option<crate::crs_block::CrsBlock>,
     pub(crate) transform: Option<super::GeoTransform>,
     /// What [`parse`] or [`parse_gdal_metadata`] left out or cut, one line a kind with a count,
     /// for the caller to say (AGENTS.md, Never silent). Empty when the document is read whole.
@@ -660,8 +661,15 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
             if text.contains('[') { super::wkt::read_wkt_noted(text) } else { super::Crs::parse(text).map(|crs| (crs, Vec::new())) };
         match parsed.and_then(|(crs, note)| crs.transformer().map(|_| (crs, note))) {
             Ok((crs, note)) => {
-                pam.crs = Some(crs);
-                pam.lost.extend(note);
+                let mut notes = crate::loss::Notes::from(note);
+                let horizontal = crs.without_heights();
+                pam.crs_block = if text.contains('[') {
+                    super::wkt::vertical_recorded(text, Some(crs), &mut notes)
+                } else {
+                    horizontal.and_then(|_| crate::crs_block::CrsBlock::of_code(u32::from(crs.epsg())))
+                };
+                pam.crs = Some(horizontal.unwrap_or(crs));
+                pam.lost.extend(notes);
             }
             Err(error) => pam.lost.push(Note::loss(LossCode::DroppedCrsName, format!("its coordinate system cannot be read ({error})"))),
         }

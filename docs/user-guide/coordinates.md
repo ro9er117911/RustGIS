@@ -224,12 +224,19 @@ These are known limits. Where RustGIS can tell one applies, it says so:
   export to GeoJSON, a Shapefile or a PostGIS table can't, and says so, unless the Shapefile's
   coordinate system or the table's own SRID is a compound one that gives it. So does any export when
   the system exported to names another vertical one. A vertical system EPSG doesn't have can't be
-  recorded, and other readers don't keep theirs: a raster `.prj`, a GDAL `.aux.xml`, a raster
+  recorded. Readers that leave a vertical system out include a raster `.prj`, a non-TIFF raster's GDAL `.aux.xml`, a raster
   GeoPackage, a File Geodatabase layer without heights, PDF, LAS or LAZ WKT record, or a Zarr store.
   Each says so ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), on another body than
   the Earth too, where a vertical system written after the body's own (`…],VERTCS[…]`, as Esri
-  writes it) is refused instead, with the reason. Some don't say it yet, such as a GeoTIFF or LAS
+  writes it) is refused instead, with the reason. Some don't say it yet, such as a LAS
   vertical GeoKey, imported QGIS projects and a tool's coordinate system given as WKT.
+- **Elevation rasters.** In Layer Properties, open **Source** to see **Vertical system**.
+  A GeoTIFF can give it in a vertical GeoKey or a compound system, including one in its
+  `.aux.xml`. SRTM height tiles and DTED files marked `E96` use EGM96 height (EPSG:5773).
+  If a file gives no system, the pane shows **Not known**. If RustGIS cannot record a system
+  the file names, it also reports `dropped.vertical-crs`. The project keeps the last system read
+  successfully. Reloading the data or repairing the source updates it from the file.
+  The values of the cells stay the same.
 - **Heights above the ellipsoid**, as GPS gives them, are recorded for a layer in a geographic 3D
   system (`EPSG:4979` for WGS 84), and for a Shapefile whose `.prj` gives them on its own datum
   (`,VERTCS["WGS_1984",DATUM[…]…]`). They are converted with the coordinates when the layer goes to

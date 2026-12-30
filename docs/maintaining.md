@@ -1063,6 +1063,11 @@ can't use, or any other word, is taken as unknown, said once as the file is read
 file's own system (`file_crs`). A layer saved without a block opens without one, in a geographic 3D
 system (`EPSG:4979`) too, as 0.13.0 saved them: its heights may be from another surface. A coordinate epoch is left for a capability of its own.
 
+An elevation raster keeps its vertical system in `raster.crs_block` on the layer. Only files
+with that block require `raster-crs-block`. A reader that knows only `crs-block` would drop
+the field on save. A successful read replaces the recorded system, including when the new
+file names none. A failed read leaves the saved block in place.
+
 A layer or table whose source says each polygon lies on the left of its rings (GeoParquet's
 `"orientation": "counterclockwise"`, SQL Server's `geography`) is saved with `polygon_on_left: true`
 (`Dataset::polygon_on_left`, #1354), a window onto a streamed source too: a ring that loops around a

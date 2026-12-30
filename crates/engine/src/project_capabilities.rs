@@ -4426,6 +4426,10 @@ fn held_natively(ds: &rustgis_data::Dataset) -> bool {
     !ds.windowed && ds.coord_crs() != rustgis_data::raster::Crs::LonLat
 }
 
+fn raster_crs_block(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.crs_block.is_some())
+}
+
 /// Whether a dataset is saved with a coordinate system block (`Dataset::crs_block`), a window
 /// onto a source too, which an older reader would save again without.
 fn has_crs_block(ds: &rustgis_data::Dataset) -> bool {
@@ -4760,6 +4764,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.labels.in_order().any(draws_callouts_anew), "label-callout-line"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_crs_block(&layer.dataset), super::CRS_BLOCK),
+        (raster_crs_block(layer), super::RASTER_CRS_BLOCK),
         (layer.dataset.polygon_on_left, super::POLYGON_ON_LEFT),
         (saves_heights(layer), super::FEATURE_HEIGHTS),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
@@ -4823,6 +4828,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut dbf_encoding = false;
     let mut field_time_zone = false;
     let mut crs_block = false;
+    let mut raster_block = false;
     let mut polygon_on_left = false;
     let mut heights = false;
     let mut lidar_crs = false;
@@ -4954,6 +4960,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         crs_block |= map.layers.iter().any(|layer| has_crs_block(&layer.dataset));
+        raster_block |= map.layers.iter().any(raster_crs_block);
         polygon_on_left |= map.layers.iter().any(|layer| layer.dataset.polygon_on_left);
         heights = heights || map.layers.iter().any(saves_heights);
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
@@ -5058,6 +5065,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (paper, "blank-paper"),
         (native, super::NATIVE_COORDINATES),
         (crs_block, super::CRS_BLOCK),
+        (raster_block, super::RASTER_CRS_BLOCK),
         (polygon_on_left, super::POLYGON_ON_LEFT),
         (heights, super::FEATURE_HEIGHTS),
         (dbf_encoding, super::DBF_ENCODING),

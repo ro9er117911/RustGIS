@@ -71,8 +71,9 @@ fn srtm_and_dted_are_added_by_path_with_their_extent() {
         let (extent, w, h) = placed(&s, &result);
         assert_eq!((w, h), (1201, 1201), "{name}");
         assert!(near(extent, bbox), "{name}: {extent:?}");
-        // The vertical reference is said once, as the layer is added.
-        assert_eq!(s.notices.iter().filter(|n| n.text.contains("EGM96 geoid")).count(), 1, "{name}: {:?}", s.notices);
+        let info = s.run("raster.info", &json!({"layer": result["layer"]})).unwrap();
+        assert_eq!(info["verticalCrs"]["epsg"], 5773, "{name}");
+        assert!(!s.notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedVerticalCrs)), "{name}: {:?}", s.notices);
         let voids = s.notices.iter().filter(|n| n.text.contains("void")).count();
         assert_eq!(voids, usize::from(name.ends_with(".hgt")), "{name}: {:?}", s.notices);
     }

@@ -175,9 +175,15 @@ impl CrsBlock {
     }
 
     /// The vertical system's EPSG code, when its definition gives one.
-    pub(crate) fn epsg(&self) -> Option<u32> {
+    pub fn epsg(&self) -> Option<u32> {
         let Vertical::System(map) = &self.0.vertical else { return None };
         code(map).filter(|(authority, _)| authority == "EPSG").and_then(|(_, code)| code.parse().ok())
+    }
+
+    /// The datum named by the vertical definition, for checking a second datum given in a file.
+    pub(crate) fn datum_epsg(&self) -> Option<u32> {
+        let Vertical::System(map) = &self.0.vertical else { return None };
+        code(map.get("datum")?.as_object()?).filter(|(authority, _)| authority == "EPSG").and_then(|(_, code)| code.parse().ok())
     }
 
     /// The vertical system's name (`NAVD88 height`), when one is known.

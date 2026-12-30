@@ -704,7 +704,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             for (code, text) in crate::style_read_notices(&m.layers, []) {
                 s.notify_loss(code, text);
             }
-            if let Some((code, text)) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), &l.dataset))) {
+            if let Some((code, text)) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), l.vertical_unread()))) {
                 s.notify_loss(code, text);
             }
             if let Some((code, text)) = crate::attention::exclusions::read_notices(m.layers.iter()) {

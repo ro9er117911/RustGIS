@@ -10289,7 +10289,7 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     for (code, text) in crate::style_read_notices([&layer], []) {
         s.notify_loss(code, text);
     }
-    if let Some((code, text)) = crate::vertical_unread_notice([(layer.name.as_str(), &layer.dataset)]) {
+    if let Some((code, text)) = crate::vertical_unread_notice([(layer.name.as_str(), layer.vertical_unread())]) {
         s.notify_loss(code, text);
     }
     if let Some((code, text)) = crate::attention::exclusions::read_notices([&layer]) {

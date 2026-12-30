@@ -25,7 +25,7 @@
 //! beyond the whole-degree lines on every side, so a tile's extent is one degree plus one cell
 //! wide ([`super::post_transform`]).
 
-use super::{ColorHint, Crs, Raster, max_samples, post_transform, step_within, vertical_note, void_note};
+use super::{ColorHint, Crs, Raster, max_samples, post_transform, step_within, void_note};
 use crate::{DataError, Result};
 
 /// The no-data value of a tile: a void.
@@ -196,7 +196,7 @@ fn read_checked_limited(
         r.step = step as u32;
         r.posts = true;
     }
-    r.lost.push(vertical_note("the EGM96 geoid (mean sea level)"));
+    r.crs_block = super::egm96(&mut r.lost);
     r.lost.extend(void_note(voids, (side * side) as u64, VOID));
     Ok(r)
 }
@@ -273,19 +273,18 @@ mod tests {
             assert_eq!(r.value(0, 1200, 0), Some(7.0), "the north-east sample");
             assert_eq!(r.value(0, 600, 600), None, "a void is no data");
             assert_eq!(r.overview, None);
-            assert_eq!(r.lost.len(), 2, "{:?}", r.lost);
-            assert!(r.lost[0].contains("EGM96 geoid"), "{:?}", r.lost);
-            assert_eq!(r.lost[1], "2 of its 1442401 heights are voids (-32768), read as no data");
+            assert_eq!(r.crs_block.unwrap().epsg(), Some(5773));
+            assert_eq!(r.lost, ["2 of its 1442401 heights are voids (-32768), read as no data"]);
         }
         // Tiles at the poles and the antimeridian open, their edges half a cell past the lines.
         for name in ["N89E179.hgt", "S90W180.hgt"] {
             let r = read(name, &bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!r.extent().is_empty(), "{name}");
         }
-        // With no voids, nothing is said of them; the vertical reference still is.
+        // No voids and a known vertical reference.
         let r = read("N00E000.hgt", &tile(|_, _| 1)).unwrap();
-        assert_eq!(r.lost.len(), 1, "{:?}", r.lost);
-        assert!(r.lost[0].contains("EGM96"));
+        assert!(r.lost.is_empty(), "{:?}", r.lost);
+        assert_eq!(r.crs_block.unwrap().epsg(), Some(5773));
     }
 
     #[test]

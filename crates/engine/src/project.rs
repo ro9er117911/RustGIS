@@ -171,6 +171,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-bivariate-shares",
     NATIVE_COORDINATES,
     CRS_BLOCK,
+    RASTER_CRS_BLOCK,
     POLYGON_ON_LEFT,
     FEATURE_HEIGHTS,
     ENGINEERING_CRS,
@@ -333,6 +334,8 @@ pub(crate) const NATIVE_COORDINATES: &str = "native-coordinates";
 /// A layer or table with a coordinate system block (`Dataset::crs_block`, #1853 piece 7): the
 /// vertical system of its heights, which an older reader would save again without.
 pub(crate) const CRS_BLOCK: &str = "crs-block";
+/// A raster layer's own block. Readers of just the dataset block would discard this one.
+pub(crate) const RASTER_CRS_BLOCK: &str = "raster-crs-block";
 /// A layer or table whose source says each polygon lies on the left of its rings
 /// (`Dataset::polygon_on_left`, #1354): an older reader would read a ring looping around a pole as
 /// its smaller side, and save the project again without saying which side is inside.
@@ -2126,7 +2129,7 @@ impl Project {
             for (code, text) in crate::style_read_notices(layers.clone(), &self.styles) {
                 notices.push(ReadNotice::loss(code, text));
             }
-            if let Some((code, text)) = crate::vertical_unread_notice(layers.clone().map(|l| (l.name.as_str(), &l.dataset))) {
+            if let Some((code, text)) = crate::vertical_unread_notice(layers.clone().map(|l| (l.name.as_str(), l.vertical_unread()))) {
                 notices.push(ReadNotice::loss(code, text));
             }
             if let Some((code, text)) = crate::attention::exclusions::read_notices(layers) {
@@ -2953,12 +2956,15 @@ impl Project {
         // takes them (`take_read_notices`) and none of the tables, which it doesn't take.
         if map_limit.is_none() && !styles_only {
             let layers = p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers);
-            let read = layers.map(|l| (l.name.as_str(), &l.dataset)).chain(p.tables.iter().map(|t| (t.dataset.name.as_str(), &t.dataset)));
+            let read =
+                layers.map(|l| (l.name.as_str(), l.vertical_unread())).chain(p.tables.iter().map(|t| {
+                    (t.dataset.name.as_str(), t.dataset.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::unread))
+                }));
             if let Some((code, text)) = crate::vertical_unread_notice(read) {
                 p.read_notices.push((ReadPart::Maps, ReadNotice::loss(code, text)));
             }
             let layers = p.maps.iter_mut().chain(p.offline_areas.iter_mut().map(|a| &mut a.data)).flat_map(|m| m.layers.iter_mut());
-            layers.filter_map(|l| l.dataset.crs_block.as_mut()).for_each(rustgis_data::crs_block::CrsBlock::clear_unread);
+            layers.for_each(rustgis_map::Layer::clear_vertical_unread);
         }
         p.tables.iter_mut().filter_map(|t| t.dataset.crs_block.as_mut()).for_each(rustgis_data::crs_block::CrsBlock::clear_unread);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system

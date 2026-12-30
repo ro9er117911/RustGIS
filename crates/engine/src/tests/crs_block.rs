@@ -161,3 +161,77 @@ fn found<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
         _ => None,
     }
 }
+
+const RASTER: &str = include_str!("../../../../schema/fixtures/raster_crs_block.rgis");
+
+#[test]
+fn raster_crs_block_is_required_only_where_saved() {
+    let mut p = Project::from_json(RASTER).unwrap();
+    for known in [true, false] {
+        let map = &p.maps[0];
+        let layer = &map.layers[0];
+        assert!(layer.dataset.crs_block.is_none());
+        assert_eq!(layer.raster.as_ref().unwrap().crs_block, known.then(|| CrsBlock::of_epsg(8904).unwrap()));
+        for bytes in [
+            serde_json::to_vec(&p).unwrap(),
+            crate::project::map_file_bytes(map).unwrap(),
+            crate::project::layer_file_bytes(layer).unwrap(),
+            crate::project::group_file_within(&[], &map.layers, crate::cmd::exports::Output::UNLIMITED).unwrap(),
+        ] {
+            let file: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(file["format"], 2);
+            let needs = file["requires"].as_array().map(Vec::as_slice).unwrap_or_default();
+            assert_eq!(needs.contains(&json!("raster-crs-block")), known);
+            assert!(!needs.contains(&json!("crs-block")));
+            assert_eq!(found(&file, "crs_block").is_some(), known);
+        }
+        p.maps[0].layers[0].raster.as_mut().unwrap().crs_block = None;
+    }
+}
+
+/// The embedded 2 by 2 GeoTIFF is the source, independent of the project's stored block.
+fn embedded_tiff_with_vertical_key(code: u16) -> String {
+    use base64::Engine;
+    let file: Value = serde_json::from_str(RASTER).unwrap();
+    let data = file["maps"][0]["layers"][0]["raster"]["embedded"].as_str().unwrap();
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let mut bytes = base64.decode(data).unwrap();
+    // VerticalGeoKey, inline SHORT, one value, EPSG:8904 (little-endian).
+    let key = [0, 16, 0, 0, 1, 0, 200, 34];
+    let at = bytes.windows(key.len()).position(|w| w == key).unwrap() + 6;
+    bytes[at..at + 2].copy_from_slice(&code.to_le_bytes());
+    base64.encode(bytes)
+}
+
+#[test]
+fn a_geotiff_upload_reports_a_vertical_system_or_its_loss_once() {
+    for (code, expected, dropped) in [(8904, Some(8904), 0), (0, None, 0), (32767, None, 1)] {
+        let mut session = Session::new(Project::default());
+        let data = embedded_tiff_with_vertical_key(code);
+        let added = session.run("layer.addDataBytes", &json!({"fileName": "A.tif", "data": data})).unwrap();
+        let info = session.run("raster.info", &json!({"layer": added["layer"]})).unwrap();
+        assert_eq!(info["crs"], "EPSG:3826");
+        assert_eq!(info["verticalCrs"]["epsg"], json!(expected));
+        assert_eq!(info["verticalCrs"].is_null(), expected.is_none());
+        assert_eq!(info["bands"][0]["mean"], 35.0);
+        assert_eq!(session.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedVerticalCrs)).count(), dropped);
+    }
+}
+
+#[test]
+fn a_future_raster_crs_block_is_kept_unless_the_source_gives_a_known_system() {
+    for (code, notices) in [(0, 1), (8904, 0)] {
+        let mut file: Value = serde_json::from_str(RASTER).unwrap();
+        let raster = &mut file["maps"][0]["layers"][0]["raster"];
+        let original = raster["crs_block"].clone();
+        raster["embedded"] = json!(embedded_tiff_with_vertical_key(code));
+        let future = json!({"vertical": "future"});
+        raster["crs_block"] = future.clone();
+        let mut p = Project::from_json(&file.to_string()).unwrap();
+        let said = p.take_read_notices(&ALL_PARTS);
+        assert_eq!(said.iter().filter(|n| n.loss == Some(LossCode::AssumedVerticalCrs)).count(), notices);
+        assert!(p.take_read_notices(&ALL_PARTS).is_empty());
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["maps"][0]["layers"][0]["raster"]["crs_block"], if code == 0 { future } else { original });
+    }
+}
